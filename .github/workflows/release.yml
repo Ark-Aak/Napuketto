@@ -182,15 +182,60 @@ jobs:
             - name: 发布前测试
               run: pnpm release:test
 
-            # 打包工作区（排除 node_modules 与 .git）：publish job 持 OIDC token，
-            # 不跑 install / build / test，也不持 App token。
-            - name: 打包工作区
-              run: tar --exclude=./node_modules --exclude=./.git -czf "$RUNNER_TEMP/release-workspace.tgz" .
+            # 在无 OIDC 权限的 prepare 中打包并校验所有发布 tarball：
+            # publish job 仅下载这些 .tgz 并直接执行 npm publish，不跑 install / build / test / 仓库脚本。
+            - name: 打包发布归档
+              run: |
+                  set -euo pipefail
+                  out="$RUNNER_TEMP/release-packages"
+                  rm -rf "$out"
+                  mkdir -p "$out"
+
+                  # loader 依赖 gitlink 与原生 stub 校验，必须在含 .git 与 submodule 的 prepare 阶段打包
+                  node tooling/release/pack-loader.ts "$out"
+
+                  manifest="$out/manifest.tsv"
+                  : > "$manifest"
+
+                  add_entry() {
+                      local name="$1"
+                      local version="$2"
+                      local file="$3"
+                      local digest
+                      digest=$(sha256sum "$out/$file" | awk '{print $1}')
+                      printf '%s\t%s\t%s\t%s\n' "$name" "$version" "$file" "$digest" >> "$manifest"
+                  }
+
+                  pack_workspace_pkg() {
+                      local dir="$1"
+                      local name version expected
+                      name=$(node -p "require('./$dir/package.json').name")
+                      version=$(node -p "require('./$dir/package.json').version")
+                      pnpm --filter "$name" pack --pack-destination "$out"
+                      expected="${name#@}"
+                      expected="${expected//\//-}-${version}.tgz"
+                      if [ ! -f "$out/$expected" ]; then
+                          echo "::error::未找到预期 tarball: $out/$expected"
+                          exit 1
+                      fi
+                      add_entry "$name" "$version" "$expected"
+                  }
+
+                  pack_workspace_pkg "packages/kernel"
+                  pack_workspace_pkg "packages/media"
+                  pack_workspace_pkg "packages/network"
+                  pack_workspace_pkg "packages/adapter"
+                  loader_version=$(node -p "require('./packages/loader/package.json').version")
+                  add_entry "@napuketto/loader" "$loader_version" "loader.tgz"
+                  pack_workspace_pkg "apps/cli"
+                  pack_workspace_pkg "apps/create"
+
+                  cat "$manifest"
 
             - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
               with:
-                  name: release-workspace
-                  path: ${{ runner.temp }}/release-workspace.tgz
+                  name: release-packages
+                  path: ${{ runner.temp }}/release-packages
                   retention-days: 30
 
     publish:
@@ -208,11 +253,6 @@ jobs:
             contents: read
             id-token: write
         steps:
-            - name: Setup pnpm
-              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-              with:
-                  version: 12.4.1
-
             # 内置 npm >= 11.5.1（OIDC 可信发布要求）
             - name: Setup Node
               uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -221,21 +261,34 @@ jobs:
 
             - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
               with:
-                  name: release-workspace
-                  path: ${{ runner.temp }}
-
-            - name: 解包到工作区
-              run: |
-                  mkdir -p "$GITHUB_WORKSPACE"
-                  tar -xzf "$RUNNER_TEMP/release-workspace.tgz" -C "$GITHUB_WORKSPACE"
+                  name: release-packages
+                  path: ${{ runner.temp }}/release-packages
 
             # NPM_CONFIG_LOGLEVEL=verbose 保留 OIDC 换 token 失败细节
-            # 本 job 无 App token，不跑 pnpm install / build / test。
+            # 本 job 无 App token，不跑 pnpm install / build / test / 仓库脚本。
             - name: 发布到 npm
-              working-directory: ${{ github.workspace }}
               env:
                   NPM_CONFIG_LOGLEVEL: verbose
-              run: pnpm release:publish
+              run: |
+                  set -euo pipefail
+                  dir="$RUNNER_TEMP/release-packages"
+                  while IFS=$'\t' read -r name version file digest; do
+                      [ -n "$name" ] || continue
+                      actual=$(sha256sum "$dir/$file" | awk '{print $1}')
+                      if [ "$actual" != "$digest" ]; then
+                          echo "::error::$name@$version tarball SHA-256 mismatch: expected $digest, got $actual"
+                          exit 1
+                      fi
+                      if npm view "$name@$version" version >/dev/null 2>"$RUNNER_TEMP/npm-view.log"; then
+                          echo "$name@$version already published, skipping"
+                      elif grep -q "E404" "$RUNNER_TEMP/npm-view.log"; then
+                          echo "Publishing $name@$version ($file)"
+                          npm publish "$dir/$file" --access public --ignore-scripts --provenance
+                      else
+                          cat "$RUNNER_TEMP/npm-view.log" >&2
+                          exit 1
+                      fi
+                  done < "$dir/manifest.tsv"
 
     tag:
         name: tag（推送新增版本 tag）
