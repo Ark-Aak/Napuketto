@@ -36,6 +36,8 @@ on:
   pull_request_target:
     types: [opened]
 
+permissions: {}
+
 jobs:
   triage-issue:
     if: github.event_name == 'issues'

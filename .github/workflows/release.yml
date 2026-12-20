@@ -136,20 +136,17 @@ jobs:
                       appendFileSync(process.env.GITHUB_OUTPUT, `should-publish=${hasUnpublished}\n`);
                   '
 
-    publish:
-        name: publish（OIDC 发包，需 environment 审批）
+    prepare:
+        name: prepare（构建 / 测试 / 打包）
         needs: version
         if: needs.version.outputs.should-publish == 'true'
         runs-on: ubuntu-24.04
         timeout-minutes: 30
         concurrency:
-            group: release-publish
+            group: release-prepare
             cancel-in-progress: false
-        environment:
-            name: release
         permissions:
             contents: read
-            id-token: write
         steps:
             - id: app-token
               uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -170,7 +167,6 @@ jobs:
               with:
                   version: 12.4.1
 
-            # 内置 npm >= 11.5.1（OIDC 可信发布要求）
             - name: Setup Node
               uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
               with:
@@ -186,11 +182,92 @@ jobs:
             - name: 发布前测试
               run: pnpm release:test
 
+            # 打包工作区（排除 node_modules 与 .git）：publish job 持 OIDC token，
+            # 不跑 install / build / test，也不持 App token。
+            - name: 打包工作区
+              run: tar --exclude=./node_modules --exclude=./.git -czf "$RUNNER_TEMP/release-workspace.tgz" .
+
+            - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+              with:
+                  name: release-workspace
+                  path: ${{ runner.temp }}/release-workspace.tgz
+                  retention-days: 30
+
+    publish:
+        name: publish（OIDC 发包，需 environment 审批）
+        needs: [version, prepare]
+        if: needs.version.outputs.should-publish == 'true' && needs.prepare.result == 'success'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        concurrency:
+            group: release-publish
+            cancel-in-progress: false
+        environment:
+            name: release
+        permissions:
+            contents: read
+            id-token: write
+        steps:
+            - name: Setup pnpm
+              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+              with:
+                  version: 12.4.1
+
+            # 内置 npm >= 11.5.1（OIDC 可信发布要求）
+            - name: Setup Node
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 24.16.0
+
+            - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+              with:
+                  name: release-workspace
+                  path: ${{ runner.temp }}
+
+            - name: 解包到工作区
+              run: |
+                  mkdir -p "$GITHUB_WORKSPACE"
+                  tar -xzf "$RUNNER_TEMP/release-workspace.tgz" -C "$GITHUB_WORKSPACE"
+
             # NPM_CONFIG_LOGLEVEL=verbose 保留 OIDC 换 token 失败细节
+            # 本 job 无 App token，不跑 pnpm install / build / test。
             - name: 发布到 npm
+              working-directory: ${{ github.workspace }}
               env:
                   NPM_CONFIG_LOGLEVEL: verbose
               run: pnpm release:publish
+
+    tag:
+        name: tag（推送新增版本 tag）
+        needs: publish
+        if: needs.publish.result == 'success'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 10
+        permissions:
+            contents: write
+        steps:
+            - id: app-token
+              uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+              with:
+                  client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+                  private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+                  repositories: Napuketto
+
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 0
+                  persist-credentials: false
+                  token: ${{ steps.app-token.outputs.token }}
+
+            - name: Setup pnpm
+              uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+              with:
+                  version: 12.4.1
+
+            - name: Setup Node
+              uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+              with:
+                  node-version: 24.16.0
 
             - name: 推送新增版本 tag
               env:
