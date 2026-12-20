@@ -75,6 +75,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      issues: write
       pull-requests: write
     steps:
       - name: 按路径自动打标
